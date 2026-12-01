@@ -1,8 +1,14 @@
 # ---------------------------------------------------------------------------
-# CMI Alianza — Stack para desplegar en el servidor con Portainer CE
-# (stack desde Git, "Compose path": docker-compose.portainer.yml).
+# CMI Alianza — Stack del ambiente QA para Portainer CE
+# (stack desde Git, "Compose path": docker-compose.portainer.qa.yml).
 # Para desarrollo local se sigue usando docker-compose.yml / docker-compose.local.yml.
 # ---------------------------------------------------------------------------
+# Ambientes (desde 2026-12-01): docker-compose.portainer.dev.yml y docker-compose.portainer.qa.yml,
+# un stack por ambiente. Pueden correr en el mismo Docker sin cruzarse: cada uno tiene su proyecto,
+# contenedores (cmi-qa-*), red privada, volúmenes, router de Traefik y subdominio.
+# Un cambio de servicio, imagen o variable se replica en los dos archivos. Lo único que cambia
+# entre ellos es lo marcado con "AMBIENTE".
+#
 # Diferencias con docker-compose.yml:
 # - `pull_policy: build` en las imágenes propias (app, nginx): evita que Portainer
 #   intente DESCARGAR `cmi_app`/`cmi_nginx` de un registro (de ahí el error
@@ -14,23 +20,28 @@
 #   "Environment variables" del stack (Portainer > Stack > Environment).
 # - Datos persistentes (MySQL, documentos, storage) en volúmenes con nombre.
 # - Entrada pública por el Traefik del servidor (red externa net_proxy, TLS en
-#   Traefik, entrypoint websecure). Router/servicio `cmi` para no chocar con
-#   otros stacks del mismo Traefik.
+#   Traefik, entrypoint websecure). Router/servicio `cmi-web-qa` para no chocar
+#   con el stack de dev ni con otros stacks del mismo Traefik.
 #
 # Variables del stack (Portainer > Stack > Environment):
 #   APP_KEY            OBLIGATORIA  -> `php artisan key:generate --show`
 #   DB_PASSWORD        OBLIGATORIA
 #   DB_ROOT_PASSWORD   OBLIGATORIA
-#   APP_HOST           (por defecto cmi-dev.servitel.co)
-#   APP_URL            (por defecto https://cmi-dev.servitel.co)
+#   APP_HOST           (por defecto cmi-qa.servitel.co)
+#   APP_URL            (por defecto https://cmi-qa.servitel.co)
 #   APP_ENV, APP_DEBUG, APP_LOCALE, LOG_LEVEL   (opcionales; defaults dev)
 #   DB_DATABASE, DB_USERNAME                    (por defecto cmi / cmi)
 #   TRAEFIK_ENTRYPOINT (por defecto websecure)
+#   RED_SUBNET         (por defecto 172.16.250.80/28) subnet de la red privada
 #
-# La red externa net_proxy la crea Traefik; debe existir antes del despliegue.
+# Antes del primer despliegue, en el servidor:
+#   - La red net_proxy debe existir (la crea Traefik):  docker network ls | grep net_proxy
+#   - El DNS de cmi-qa.servitel.co debe apuntar al servidor.
+#   - No deben existir contenedores cmi-qa-app / -nginx / -mysql de otro stack.
 # ---------------------------------------------------------------------------
 
-name: cmi-alianza
+# AMBIENTE: el sufijo -qa evita choques con el stack de dev.
+name: cmi-alianza-qa
 
 services:
 
@@ -39,7 +50,7 @@ services:
       context: .
       dockerfile: Dockerfile
     pull_policy: build
-    container_name: cmi-app
+    container_name: cmi-qa-app
     restart: unless-stopped
     working_dir: /var/www
     # Config de Laravel por entorno (Portainer las inyecta). Las marcadas con
@@ -49,7 +60,7 @@ services:
       APP_ENV: ${APP_ENV:-local}
       APP_KEY: ${APP_KEY:?falta APP_KEY en las variables del stack}
       APP_DEBUG: ${APP_DEBUG:-true}
-      APP_URL: ${APP_URL:-https://cmi-dev.servitel.co}
+      APP_URL: ${APP_URL:-https://cmi-qa.servitel.co}
       APP_LOCALE: ${APP_LOCALE:-es}
       LOG_CHANNEL: stack
       LOG_LEVEL: ${LOG_LEVEL:-debug}
@@ -81,29 +92,35 @@ services:
       context: .
       dockerfile: docker/nginx/Dockerfile
     pull_policy: build
-    container_name: cmi-nginx
+    container_name: cmi-qa-nginx
     restart: unless-stopped
     logging:
       driver: "json-file"
       options: { max-size: "20m", max-file: "3" }
+    # AMBIENTE: contenedor de PHP-FPM de este ambiente (docker/nginx/default.conf.template).
+    environment:
+      PHP_FPM_HOST: cmi-qa-app
     # Mismo volumen de documentos que `app` para poder servirlos como estáticos.
     volumes:
       - cmi-bodega:/var/www/public/bodega_documental
     networks: [red, net_proxy]
     depends_on: [app]
+    # Entrada pública: https://cmi-qa.servitel.co por Traefik (TLS en Traefik).
+    # AMBIENTE: router y servicio con nombre propio (cmi-web-qa) para no chocar con el
+    # stack de dev ni con otros stacks del mismo Traefik.
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=net_proxy"
-      - "traefik.http.routers.cmi.rule=Host(`${APP_HOST:-cmi-dev.servitel.co}`)"
-      - "traefik.http.routers.cmi.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.cmi.tls=true"
+      - "traefik.http.routers.cmi-web-qa.rule=Host(`${APP_HOST:-cmi-qa.servitel.co}`)"
+      - "traefik.http.routers.cmi-web-qa.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.cmi-web-qa.tls=true"
       # Descomenta si Traefik emite certificados con un resolver (Let's Encrypt):
-      # - "traefik.http.routers.cmi.tls.certresolver=${TRAEFIK_CERTRESOLVER:-le}"
-      - "traefik.http.services.cmi.loadbalancer.server.port=80"
+      # - "traefik.http.routers.cmi-web-qa.tls.certresolver=${TRAEFIK_CERTRESOLVER:-le}"
+      - "traefik.http.services.cmi-web-qa.loadbalancer.server.port=80"
 
   mysql:
     image: mysql:8.0
-    container_name: cmi-mysql
+    container_name: cmi-qa-mysql
     restart: unless-stopped
     logging:
       driver: "json-file"
@@ -130,19 +147,29 @@ services:
 
 # ---------------------------------------------------------------------------
 # Redes
-#   red       -> privada del stack (app <-> nginx <-> mysql).
+#   red       -> privada del stack (app <-> nginx <-> mysql). AMBIENTE: cmi-qa-red.
 #   net_proxy -> red EXTERNA del Traefik del servidor (no la crea este stack).
+#
+#   La red privada lleva subnet fijo: en el servidor los pools automáticos de Docker están
+#   agotados ("all predefined address pools have been fully subnetted", 2026-11-30).
+#   /28 = 14 IPs, de sobra para app + nginx + mysql. AMBIENTE: dev 172.16.250.64/28,
+#   qa 172.16.250.80/28 (Cotizaciones usa .0 y .16, Serviayuda .32 y .48). Si choca con
+#   otra red ("Pool overlaps"), definir RED_SUBNET en las variables del stack.
 # ---------------------------------------------------------------------------
 networks:
   red:
-    name: cmi-red
+    name: cmi-qa-red
+    ipam:
+      config:
+        - subnet: ${RED_SUBNET:-172.16.250.80/28}
   net_proxy:
     external: true
 
+# AMBIENTE: volúmenes propios de qa (cmi-qa-*); dev usa cmi-* sin sufijo.
 volumes:
   cmi-mysql-data:
-    name: cmi-mysql-data
+    name: cmi-qa-mysql-data
   cmi-storage:
-    name: cmi-storage
+    name: cmi-qa-storage
   cmi-bodega:
-    name: cmi-bodega
+    name: cmi-qa-bodega
