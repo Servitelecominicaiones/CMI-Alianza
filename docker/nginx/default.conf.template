@@ -1,0 +1,32 @@
+server {
+    listen 80;
+    index index.php index.html;
+    root /var/www/public;
+
+    # PHP-FPM por el nombre de contenedor (único en el servidor), NO por el nombre de
+    # servicio "app": en Portainer nginx también está en net_proxy, donde otros stacks
+    # pueden tener un servicio "app" y Docker resolvería a ese contenedor (502).
+    # PHP_FPM_HOST lo pone cada compose (cmi-dev-app, cmi-qa-app; local: app); la imagen
+    # de nginx lo sustituye al arrancar (envsubst de /etc/nginx/templates, solo variables
+    # definidas: $uri y demás quedan intactas).
+    # resolver + variable: re-resuelve la IP si app se recrea, sin reiniciar nginx.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $php_fpm ${PHP_FPM_HOST}:9000;
+
+    client_max_body_size 25m;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        fastcgi_pass $php_fpm;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+        include fastcgi_params;
+    }
+
+    location ~ /\.(?!well-known).*{
+        deny all;
+    }
+}
